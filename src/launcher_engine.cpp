@@ -241,8 +241,37 @@ QString LauncherEngine::downloadUrl(const QString& url, const QString& destinati
     if (!trustedHosts.isEmpty() && !trustedHosts.contains(parsedUrl.host(), Qt::CaseInsensitive))
         throw std::runtime_error("İndirme kaynağı güvenilen alan adları arasında değil.");
     const QString destinationDirectory = QFileInfo(destination).absolutePath();
-    if (!QDir().mkpath(destinationDirectory) && !QFileInfo(destinationDirectory).isDir())
-        throw std::runtime_error(QString("İndirme klasörü oluşturulamadı: %1").arg(destinationDirectory).toStdString());
+
+    // Paralel indirmelerde klasör oluşturma işlemlerini sıraya al.
+    static QMutex directoryCreationMutex;
+
+    {
+        QMutexLocker locker(&directoryCreationMutex);
+
+        QDir directory;
+        const bool created = directory.mkpath(destinationDirectory);
+        const QFileInfo directoryInfo(destinationDirectory);
+
+        if (!created && !directoryInfo.isDir()) {
+            const QString parentDirectory =
+                QFileInfo(destinationDirectory).absolutePath();
+
+            throw std::runtime_error(
+                QString(
+                    "İndirme klasörü oluşturulamadı.\n"
+                    "Hedef: %1\n"
+                    "Üst klasör: %2\n"
+                    "Hata: %3"
+                )
+                .arg(destinationDirectory)
+                .arg(parentDirectory)
+                .arg(directoryInfo.exists()
+                    ? "Hedef bir klasör değil veya erişilemiyor."
+                    : "Klasör oluşturma başarısız; izinleri ve disk durumunu kontrol edin.")
+                .toStdString()
+            );
+        }
+    }
     const QString temp = destination + ".part";
     QFile output(temp);
     if (!output.open(QIODevice::WriteOnly | QIODevice::Truncate)) throw std::runtime_error(output.errorString().toStdString());
@@ -1775,343 +1804,4 @@ QJsonObject LauncherEngine::installModrinthPack(const QString& archivePath, cons
         id = baseId + "-" + QString::number(++installNumber);
     }
     const QString profileName = installNumber == 1 ? title : QString("%1 (%2)").arg(title).arg(installNumber);
-    const QString instanceDir = QDir(instancesDir_).filePath(id);
-    if (!QDir().mkpath(instanceDir)) throw std::runtime_error("Modpack profil klasörü oluşturulamadı.");
-    try {
-        if (!zip.extractUnder(instanceDir, "overrides", &why)) throw std::runtime_error(why.toStdString());
-        bool hasClientOverrides = false;
-        for (const ZipEntry& e : zip.entries()) hasClientOverrides |= e.name.startsWith("client-overrides/");
-        if (hasClientOverrides) {
-            if (!zip.extractUnder(instanceDir, "client-overrides", &why)) throw std::runtime_error(why.toStdString());
-        }
-        const QJsonArray files = index.value("files").toArray();
-        int done = 0;
-        for (const auto& fv : files) {
-            const QJsonObject file = fv.toObject();
-            const QString path = file.value("path").toString();
-            if (!safeRelativePath(path)) throw std::runtime_error(QString("Güvenli olmayan modpack yolu: %1").arg(path).toStdString());
-            const QString env = file.value("env").toObject().value("client").toString("required");
-            if (env == "unsupported") continue;
-            const QJsonArray urls = file.value("downloads").toArray();
-            if (urls.isEmpty()) throw std::runtime_error(QString("Dosya için indirme bağlantısı yok: %1").arg(path).toStdString());
-            QJsonObject hashes = file.value("hashes").toObject();
-            const QString dest = QDir(instanceDir).filePath(path);
-            downloadUrl(urls.first().toString(), dest, hashes, {});
-            ++done;
-            if (progress) progress(QString("Modpack dosyaları (%1/%2)").arg(done).arg(files.size()), files.isEmpty() ? 75 : 55 + done * 20 / files.size());
-        }
-        const QString launchId = installVersion(mcVersion, loader, loaderVersion, javaPath, progress);
-        QJsonObject profile{{"id", QFileInfo(instanceDir).fileName()}, {"name", profileName}, {"kind", "modpack"},
-            {"provider", "Modrinth"}, {"project_id", project}, {"minecraft_version", mcVersion},
-            {"loader", loader}, {"loader_version", loaderVersion}, {"launch_version", launchId},
-            {"directory", instanceDir}, {"game_directory", instanceDir},
-            {"source_archive", QFileInfo(archivePath).absoluteFilePath()}};
-        if (!saveProfile(profile, &why)) throw std::runtime_error(why.toStdString());
-        if (progress) progress("Modrinth modpack profili kuruldu", 100);
-        return profile;
-    } catch (...) { QDir(instanceDir).removeRecursively(); throw; }
-}
-QJsonObject LauncherEngine::repairLegacyModrinthPack(const QJsonObject& profile,
-                                                      const QString& javaPath,
-                                                      Progress progress) const {
-    if (profile.value("kind").toString() != "modpack" ||
-        profile.value("provider").toString() != "Modrinth" ||
-        profile.value("loader").toString() != "Vanilla") return profile;
-
-    const QString mcVersion = profile.value("minecraft_version").toString();
-    const QString gameDirectory = profile.value("directory").toString();
-    if (mcVersion.isEmpty() || gameDirectory.isEmpty() || !QFileInfo(gameDirectory).isDir()) return profile;
-
-    QStringList archives;
-    const QString savedArchive = profile.value("source_archive").toString();
-    const QFileInfo savedArchiveInfo(savedArchive);
-    if (savedArchiveInfo.isFile() && QDir::cleanPath(savedArchiveInfo.absolutePath()).compare(
-            QDir::cleanPath(QFileInfo(modpacksDir_).absoluteFilePath()), Qt::CaseInsensitive) == 0)
-        archives << savedArchiveInfo.absoluteFilePath();
-    const QFileInfoList cached = QDir(modpacksDir_).entryInfoList({"*.mrpack"}, QDir::Files, QDir::Time);
-    for (const QFileInfo& file : cached) {
-        const QString path = file.absoluteFilePath();
-        bool alreadyListed = false;
-        for (const QString& listed : archives) alreadyListed |= listed.compare(path, Qt::CaseInsensitive) == 0;
-        if (!alreadyListed) archives << path;
-    }
-
-    QString matchedArchive, matchedLoader, matchedLoaderVersion;
-    bool ambiguous = false;
-    for (const QString& archivePath : archives) {
-        ZipArchive zip;
-        QString error;
-        if (!zip.open(archivePath, &error)) continue;
-        const QJsonObject index = QJsonDocument::fromJson(zip.read("modrinth.index.json", &error)).object();
-        if (index.isEmpty() || index.value("dependencies").toObject().value("minecraft").toString() != mcVersion) continue;
-        const QJsonArray files = index.value("files").toArray();
-        if (files.isEmpty()) continue;
-
-        bool matches = true;
-        int checkedFiles = 0;
-        for (const auto& value : files) {
-            const QJsonObject file = value.toObject();
-            if (file.value("env").toObject().value("client").toString("required") == "unsupported") continue;
-            const QString relativePath = file.value("path").toString();
-            if (!safeRelativePath(relativePath)) { matches = false; break; }
-            ++checkedFiles;
-            if (!QFileInfo::exists(QDir(gameDirectory).filePath(relativePath))) { matches = false; break; }
-        }
-        if (!matches || checkedFiles == 0) continue;
-
-        const auto loader = modrinthPackLoader(index.value("dependencies").toObject());
-        if (loader.first == "Vanilla") continue;
-        if (!matchedArchive.isEmpty() && (loader.first != matchedLoader || loader.second != matchedLoaderVersion)) {
-            ambiguous = true;
-            break;
-        }
-        if (matchedArchive.isEmpty()) {
-            matchedArchive = archivePath;
-            matchedLoader = loader.first;
-            matchedLoaderVersion = loader.second;
-        }
-    }
-    if (ambiguous || matchedArchive.isEmpty()) return profile;
-
-    if (progress) progress("Eski modpack profili düzeltiliyor: " + matchedLoader, 12);
-    const QString launchId = installVersion(mcVersion, matchedLoader, matchedLoaderVersion, javaPath, progress);
-    QJsonObject repaired = profile;
-    repaired.insert("loader", matchedLoader);
-    repaired.insert("loader_version", matchedLoaderVersion);
-    repaired.insert("launch_version", launchId);
-    repaired.insert("game_directory", gameDirectory);
-    repaired.insert("source_archive", matchedArchive);
-    QString error;
-    if (!saveProfile(repaired, &error)) throw std::runtime_error(QString("Modpack profili onarıldı ancak kaydedilemedi: %1").arg(error).toStdString());
-    repaired.insert("directory", gameDirectory);
-    if (progress) progress(QString("Modpack profili %1 ile hazırlandı").arg(matchedLoader), 100);
-    return repaired;
-}
-QJsonObject LauncherEngine::installCurseForgePack(const QString& archivePath, const QJsonObject& hit,
-                                                  const QString& apiKey, const QString& javaPath,
-                                                  Progress progress) {
-    ZipArchive zip; QString why;
-    if (!zip.open(archivePath, &why)) throw std::runtime_error(why.toStdString());
-    const QJsonObject manifest = QJsonDocument::fromJson(zip.read("manifest.json", &why)).object();
-    if (manifest.isEmpty()) throw std::runtime_error(why.isEmpty() ? "CurseForge manifest.json bulunamadı." : why.toStdString());
-    const QJsonObject minecraft = manifest.value("minecraft").toObject();
-    const QString mcVersion = minecraft.value("version").toString();
-    if (mcVersion.isEmpty()) throw std::runtime_error("CurseForge modpack içinde Minecraft sürümü belirtilmemiş.");
-    QString loader = "Vanilla", loaderVersion;
-    bool supported = minecraft.value("modLoaders").toArray().isEmpty();
-    for (const auto& v : minecraft.value("modLoaders").toArray()) {
-        const QString lid = v.toObject().value("id").toString();
-        const QString low = lid.toLower();
-        if (low.startsWith("quilt-")) { loader = "Quilt"; loaderVersion = lid.mid(6); supported = true; break; }
-        if (low.startsWith("neoforge-")) { loader = "NeoForge"; loaderVersion = lid.mid(9); supported = true; break; }
-        if (low.startsWith("forge-")) { loader = "Forge"; loaderVersion = lid.mid(6); supported = true; break; }
-        if (low.startsWith("fabric-")) { loader = "Fabric"; loaderVersion = lid.mid(7); supported = true; break; }
-    }
-    if (!supported) throw std::runtime_error("Bu CurseForge modpack loader'ı desteklenmiyor.");
-    const QString title = hit.value("title").toString(manifest.value("name").toString("CurseForge Modpack"));
-    const QString project = hit.value("project_id").toString("pack");
-    const QString id = safeFolderName(title) + "-" + safeFolderName(project).left(10);
-    for (const auto& p : readProfiles()) if (p.toObject().value("id").toString() == id) throw std::runtime_error("Bu modpack zaten kurulu.");
-    QString instanceDir = QDir(instancesDir_).filePath(id);
-    if (QFileInfo::exists(instanceDir)) instanceDir += "-" + QUuid::createUuid().toString(QUuid::WithoutBraces).left(6);
-    if (!QDir().mkpath(instanceDir)) throw std::runtime_error("Modpack profil klasörü oluşturulamadı.");
-    try {
-        QString overrides = manifest.value("overrides").toString("overrides"); overrides.replace('\\', '/'); overrides = overrides.trimmed();
-        if (!overrides.isEmpty() && !zip.extractUnder(instanceDir, overrides, &why)) throw std::runtime_error(why.toStdString());
-        const QString modsDir = QDir(instanceDir).filePath("mods"); QDir().mkpath(modsDir);
-        const QJsonArray files = manifest.value("files").toArray(); int done = 0;
-        for (const auto& fv : files) {
-            const QJsonObject file = fv.toObject();
-            if (file.contains("required") && !file.value("required").toBool(true)) continue;
-            QString filename; QJsonObject metadata;
-            const QString modId = QString::number(file.value("projectID").toVariant().toLongLong());
-            const QString fileId = QString::number(file.value("fileID").toVariant().toLongLong());
-            const QString url = curseForgeFile(modId, fileId, apiKey, &filename, &metadata);
-            if (!filename.endsWith(".jar", Qt::CaseInsensitive)) throw std::runtime_error(QString("Mod dosyası .jar değil: %1").arg(filename).toStdString());
-            QJsonObject hashes;
-            for (const auto& hv : metadata.value("hashes").toArray()) {
-                const QJsonObject h = hv.toObject();
-                if (h.value("algo").toInt() == 1) hashes.insert("sha1", h.value("value"));
-                else if (h.value("algo").toInt() == 2) hashes.insert("md5", h.value("value"));
-            }
-            downloadUrl(url, QDir(modsDir).filePath(filename), hashes, {});
-            ++done;
-            if (progress) progress(QString("CurseForge modpack dosyaları (%1/%2)").arg(done).arg(files.size()), files.isEmpty() ? 75 : 40 + done * 35 / files.size());
-        }
-        const QString launchId = installVersion(mcVersion, loader, loaderVersion, javaPath, progress);
-        QJsonObject profile{{"id", QFileInfo(instanceDir).fileName()}, {"name", title}, {"kind", "modpack"},
-            {"provider", "CurseForge"}, {"project_id", project}, {"minecraft_version", mcVersion},
-            {"loader", loader}, {"loader_version", loaderVersion}, {"launch_version", launchId}, {"directory", instanceDir}};
-        if (!saveProfile(profile, &why)) throw std::runtime_error(why.toStdString());
-        if (progress) progress("CurseForge modpack profili kuruldu", 100);
-        return profile;
-    } catch (...) { QDir(instanceDir).removeRecursively(); throw; }
-}
-
-QString LauncherEngine::downloadSkin(const QString& query, Progress progress) {
-    const bool isUrl = query.startsWith("https://", Qt::CaseInsensitive) || query.startsWith("http://", Qt::CaseInsensitive);
-    QString destination;
-    if (isUrl) destination = QDir(skinsDir_).filePath("downloaded_" + QUuid::createUuid().toString(QUuid::WithoutBraces).left(12) + ".png");
-    else {
-        QString safe = query; safe.replace(QRegularExpression("[^A-Za-z0-9_.-]"), "_");
-        while (safe.startsWith('.') || safe.startsWith('_')) safe.remove(0, 1);
-        if (safe.isEmpty()) safe = "player";
-        destination = QDir(skinsDir_).filePath("downloaded_" + safe.toLower() + ".png");
-        if (QImage(destination).isNull()) QFile::remove(destination);
-        else return destination;
-    }
-    QString url = query;
-    if (!isUrl) url = "https://skinsystem.ely.by/skins/" + QString::fromLatin1(QUrl::toPercentEncoding(query)) + ".png";
-    QString temp = destination + ".part";
-    int status = 0; QByteArray body = request(url, "GET", {}, {{"User-Agent", "TuketiciLauncher/1.1"}}, 15000, &status);
-    if ((status < 200 || status >= 300 || QImage::fromData(body).isNull()) && !isUrl) {
-        const QString fallback = "https://minotar.net/skin/" + QString::fromLatin1(QUrl::toPercentEncoding(query));
-        body = request(fallback, "GET", {}, {{"User-Agent", "TuketiciLauncher/1.1"}}, 15000, &status);
-    }
-    if (status < 200 || status >= 300 || body.isEmpty() || QImage::fromData(body).isNull()) throw std::runtime_error("Skin bulunamadı veya sunucu geçerli bir görsel döndürmedi.");
-    QSaveFile file(destination); if (!file.open(QIODevice::WriteOnly) || file.write(body) != body.size() || !file.commit()) throw std::runtime_error("Skin dosyası kaydedilemedi.");
-    if (progress) progress("Skin indirildi", 100);
-    return destination;
-}
-QPair<bool, QString> LauncherEngine::uploadSkin(const QString& accessToken, const QString& pngPath, const QString& variant) const {
-    QFile file(pngPath); if (!file.open(QIODevice::ReadOnly)) return {false, "Skin dosyası bulunamadı."};
-    const QByteArray image = file.readAll();
-    if (QImage::fromData(image).isNull()) return {false, "Seçilen PNG skin geçerli değil."};
-    const QByteArray boundary = "----TitanLauncher" + QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();
-    QByteArray body;
-    body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"variant\"\r\n\r\n" + (variant.toLower() == "slim" ? "slim" : "classic") + "\r\n";
-    body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"skin.png\"\r\nContent-Type: image/png\r\n\r\n";
-    body += image; body += "\r\n--" + boundary + "--\r\n";
-    int status = 0;
-    const QByteArray response = request("https://api.minecraftservices.com/minecraft/profile/skins", "POST", body,
-        {{"Authorization", "Bearer " + accessToken.toUtf8()}, {"Content-Type", "multipart/form-data; boundary=" + boundary}, {"User-Agent", "TuketiciLauncher/1.1"}}, 30000, &status);
-    if (status == 200 || status == 204) return {true, "Skin Mojang hesabına yüklendi."};
-    return {false, QString("Skin yüklenemedi (HTTP %1): %2").arg(status).arg(qjsonError(response))};
-}
-QJsonObject LauncherEngine::queryServer(const QString& host) const {
-    if (host.trimmed().isEmpty()) throw std::runtime_error("Sunucu adresi boş olamaz.");
-    const QString url = "https://api.mcsrvstat.us/2/" + QString::fromLatin1(QUrl::toPercentEncoding(host.trimmed(), QByteArray(":.")));
-    const QJsonObject data = getJson(url, {{"User-Agent", "TuketiciLauncher/1.1"}});
-    QJsonObject out; out.insert("online", data.value("online"));
-    if (!data.value("online").toBool()) return out;
-    const QJsonObject players = data.value("players").toObject();
-    out.insert("players", players.value("online")); out.insert("max", players.value("max"));
-    out.insert("version", data.value("version"));
-    const QJsonArray clean = data.value("motd").toObject().value("clean").toArray();
-    QStringList lines; for (const auto& v : clean) lines << v.toString();
-    out.insert("motd", lines.join('\n')); return out;
-}
-QStringList LauncherEngine::installedMods(const QString& gameDirectory, const QString& filter) const {
-    const QString dir = modsDirectory(gameDirectory); QDir().mkpath(dir);
-    QStringList names = QDir(dir).entryList({"*.jar", "*.jar.disabled"}, QDir::Files, QDir::Name);
-    if (!filter.trimmed().isEmpty()) names.erase(std::remove_if(names.begin(), names.end(), [&](const QString& name) { return !name.contains(filter, Qt::CaseInsensitive); }), names.end());
-    return names;
-}
-bool LauncherEngine::setModEnabled(const QString& gameDirectory, const QString& filename, bool enabled, QString* error) const {
-    const QString base = QFileInfo(filename).fileName();
-    QString activeName;
-    if (base.endsWith(".jar.disabled", Qt::CaseInsensitive)) activeName = base.left(base.size() - QString(".disabled").size());
-    else if (base.endsWith(".jar", Qt::CaseInsensitive)) activeName = base;
-    else { if (error) *error = "Mod dosyası .jar veya .jar.disabled olmalı."; return false; }
-    const QString dir = modsDirectory(gameDirectory);
-    const QString active = QDir(dir).filePath(activeName), disabled = active + ".disabled";
-    const bool hasA = QFileInfo::exists(active), hasD = QFileInfo::exists(disabled);
-    bool ok = true;
-    if (enabled) {
-        if (hasD && hasA) ok = QFile::remove(disabled);
-        else if (hasD) ok = QFile::rename(disabled, active);
-        else if (!hasA) ok = false;
-    } else {
-        if (hasA && hasD) ok = QFile::remove(active);
-        else if (hasA) ok = QFile::rename(active, disabled);
-        else if (!hasD) ok = false;
-    }
-    if (!ok && error) *error = "Mod dosyasının durumu değiştirilemedi.";
-    return ok;
-}
-bool LauncherEngine::deleteMod(const QString& gameDirectory, const QString& filename, QString* error) const {
-    const QString base = QFileInfo(filename).fileName();
-    if (!base.endsWith(".jar", Qt::CaseInsensitive) && !base.endsWith(".jar.disabled", Qt::CaseInsensitive)) { if (error) *error = "Yalnızca .jar mod dosyaları silinebilir."; return false; }
-    const QString dir = modsDirectory(gameDirectory);
-    const QString a = QDir(dir).filePath(base.endsWith(".disabled", Qt::CaseInsensitive) ? base.left(base.size() - 9) : base);
-    const QString d = a + ".disabled";
-    bool ok = true; if (QFileInfo::exists(a)) ok &= QFile::remove(a); if (QFileInfo::exists(d)) ok &= QFile::remove(d);
-    if (!ok && error) *error = "Mod dosyası silinemedi.";
-    return ok;
-}
-
-
-
-// ---------------------------------------------------------------------------
-// Paralel indirme motoru
-// ---------------------------------------------------------------------------
-void LauncherEngine::downloadParallel(const QVector<DownloadItem>& items,
-                                      int concurrentLimit,
-                                      Progress progress,
-                                      const QString& progressLabel,
-                                      int progressBase,
-                                      int progressRange) const
-{
-    if (items.isEmpty()) return;
-
-    const int total = items.size();
-    std::atomic<int> doneCount{0};
-    std::atomic<bool> hasFailed{false};
-    QString firstError;
-    QMutex errorMutex;
-
-    // items'i concurrentLimit boyutlu batch'lere bölerek işle.
-    // Her batch'te hepsini başlat, hepsi bitince sonrakine geç.
-    const int batchSize = qBound(1, concurrentLimit, 24);
-    // Use a dedicated pool: Qt's global pool is often limited to the CPU core
-    // count, which unintentionally serialized most network downloads on laptops.
-    QThreadPool downloadPool;
-    downloadPool.setMaxThreadCount(batchSize);
-    downloadPool.setExpiryTimeout(-1);
-
-    for (int batchStart = 0; batchStart < total; batchStart += batchSize) {
-        const int batchEnd = qMin(batchStart + batchSize, total);
-        QVector<QFuture<void>> batch;
-        batch.reserve(batchEnd - batchStart);
-
-        for (int i = batchStart; i < batchEnd; ++i) {
-            const DownloadItem item = items[i];
-            batch.append(QtConcurrent::run(&downloadPool,
-                [this, item, &doneCount, &hasFailed, &firstError, &errorMutex,
-                 total, progressBase, progressRange, &progress, progressLabel]() {
-                    if (!hasFailed.load()) {
-                        try {
-                            QJsonObject hashes;
-                            if (!item.sha1.isEmpty())
-                                hashes.insert("sha1", item.sha1);
-                            downloadUrl(item.url, item.destination, hashes);
-                        } catch (const std::exception& e) {
-                            QMutexLocker lk(&errorMutex);
-                            if (!hasFailed.exchange(true))
-                                firstError = QString::fromUtf8(e.what());
-                        }
-                    }
-                    const int n = ++doneCount;
-                    if (progress) {
-                        const int pct = progressBase +
-                            (total > 0 ? n * progressRange / total : progressRange);
-                        progress(QString("%1 (%2/%3)")
-                                 .arg(progressLabel).arg(n).arg(total), pct);
-                    }
-                }
-            ));
-        }
-
-        // Bu batch'in tamamlanmasını bekle
-        for (auto& f : batch) f.waitForFinished();
-
-        // Hata varsa erken çık
-        if (hasFailed.load()) break;
-    }
-
-    if (hasFailed.load()) {
-        throw std::runtime_error(firstError.isEmpty()
-            ? "Paralel indirme sirasinda hata olustu."
-            : firstError.toStdString());
-    }
-}
+    const QString instanceDir = QDir(
