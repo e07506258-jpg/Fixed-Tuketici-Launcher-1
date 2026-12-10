@@ -1,4 +1,4 @@
-﻿#include "launcher_engine.h"
+#include "launcher_engine.h"
 #include "zip_archive.h"
 #include <QApplication>
 #include <QAbstractItemView>
@@ -1849,7 +1849,7 @@ private:
         config_.insert("horizon_minecraft_path",minecraftPath);saveConfig();
         setHorizonTaskBusy(true);setStatus("Minecraft 26.3 Horizon için hazırlanıyor…",5);
         const QString javaHint=config_.value("custom_java").toString();
-        runTask([this,prepare,minecraftPath,versionJson,javaHint]{
+        runTask([this,prepare,minecraftPath,versionJson,clientJar,javaHint]{
             TaskResult r;
             QFile versionFile(versionJson);
             if(!versionFile.open(QIODevice::ReadOnly))throw std::runtime_error("Minecraft 26.3 sürüm bilgisi okunamadı.");
@@ -2883,10 +2883,3 @@ int main(int argc,char* argv[]) {
     });
     return app.exec();
 }
-
-
-
-
-
-
-
