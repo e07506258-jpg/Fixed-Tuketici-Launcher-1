@@ -1,0 +1,60 @@
+
+name: Build Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Kaynak kodunu indir
+        uses: actions/checkout@v4
+
+      - name: Qt 6.8.3 kur
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          cache: true
+
+      - name: CMake ile yapılandır
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Launcher'ı derle
+        run: cmake --build build --config Release --parallel
+
+      - name: Paket klasörünü hazırla
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item "build/Release/TitanLauncherCpp.exe" "package/"
+          Copy-Item "LICENSE" "package/"
+
+      - name: Qt bağımlılıklarını paketle
+        shell: pwsh
+        run: |
+          windeployqt --release --compiler-runtime "package/TitanLauncherCpp.exe"
+
+      - name: Inno Setup kur
+        run: choco install innosetup -y --no-progress
+
+      - name: Kurulum dosyasını oluştur
+        shell: pwsh
+        run: |
+          iscc installer.iss
+
+      - name: Çıktıları yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: TuketiciLauncher-Windows-x64
+          path: |
+            package/
+            installer_output/*.exe
+          if-no-files-found: error
